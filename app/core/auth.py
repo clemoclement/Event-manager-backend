@@ -24,3 +24,8 @@ def get_current_user(
             status_code=401,
             detail="Invalid or expired authentication token"
         )
+def get_user_role(uid: str):
+    doc = db.collection("users").document(uid).get()
+    if doc.exists:
+        return doc.to_dict().get("role", "attendee")
+    return "attendee"
