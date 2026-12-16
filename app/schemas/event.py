@@ -1,20 +1,26 @@
-from datetime import  date as Date, time as Time
-from pydantic import BaseModel , Field
-class EventCreate(BaseModel) :
-    title:  str = Field(min_length=3)
+
+from datetime import date as Date, time as Time
+
+from pydantic import BaseModel, Field
+
+
+class EventCreate(BaseModel):
+    title: str = Field(min_length=3)
     description: str
-    date: Date 
-    time: Time
+    category: str
+    date: Date
+    start_time: Time
+    end_time: Time
     venue: str
-    available_seats: int = Field(ge=0)
-    organizer_id: str
+    capacity: int = Field(gt=0)
 
 
-class EventUpdate(BaseModel) :
+class EventUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=3)
     description: str | None = None
-    date : Date | None = None
-    time : Time | None = None
+    category: str | None = None
+    date: Date | None = None
+    start_time: Time | None = None
+    end_time: Time | None = None
     venue: str | None = None
-    available_seats: int | None = Field(default=None, ge=0)
-
+    capacity: int | None = Field(default=None, gt=0)
