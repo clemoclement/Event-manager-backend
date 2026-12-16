@@ -1,68 +1,132 @@
-from flask import Blueprint, request, jsonify
-from firebase_admin import firestore
+from datetime import datetime, timezone
+from typing import List
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.orm import Session
 
-rsvp_bp = Blueprint("rsvp", __name__)
+from auth import get_current_user_id
+from database import get_db
+from models import RSVP
+from schemas import (
+    AttendeeOut, EventCounts, RSVPCreate, RSVPOut, RSVPStatus, SummaryOut,
+)
 
-VALID_STATUSES = ["Going", "Interested"]
+router = APIRouter(prefix="/api", tags=["RSVP"])
 
-def get_db():
-    return firestore.client()
 
-# Save an RSVP, or change its status (only ONE RSVP per user per event)
-@rsvp_bp.route("/api/rsvp", methods=["POST"])
-def save_rsvp():
-    data = request.get_json() or {}
-    user_id = data.get("userId")
-    event_id = data.get("eventId")
-    status = data.get("status")
+def _naive_utc(value):
+    """SQLite stores naive datetimes, so we always store UTC without tzinfo."""
+    if value is not None and value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
-    if not user_id or not event_id:
-        return jsonify({"error": "userId and eventId are required"}), 400
-    if status not in VALID_STATUSES:
-        return jsonify({"error": "Status must be Going or Interested"}), 400
 
-    ref = get_db().collection("rsvps").document(f"{user_id}_{event_id}")
-    doc = ref.get()
+def _now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
-    if doc.exists:
-        if doc.to_dict().get("status") == status:
-            return jsonify({"error": f"You already RSVPed as {status}"}), 409
-        ref.update({"status": status})
-        return jsonify({"message": "RSVP updated"})
 
-    ref.set({
-        "userId": user_id,
-        "eventId": event_id,
-        "status": status,
-        "createdAt": firestore.SERVER_TIMESTAMP,
-    })
-    return jsonify({"message": "RSVP saved"}), 201
+@router.post("/rsvp", status_code=201)
+def save_rsvp(
+    data: RSVPCreate,
+    response: Response,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Save an RSVP, or switch it between Going and Interested."""
+    details = {
+        "event_title": data.event_title,
+        "event_date": _naive_utc(data.event_date),
+        "event_venue": data.event_venue,
+    }
+    rsvp = db.query(RSVP).filter_by(user_id=user_id, event_id=data.event_id).first()
+    if rsvp:
+        if rsvp.status == data.status:
+            raise HTTPException(status_code=409, detail=f"You already RSVPed as {data.status}")
+        rsvp.status = data.status
+        for key, value in details.items():
+            if value is not None:
+                setattr(rsvp, key, value)
+        db.commit()
+        response.status_code = 200
+        return {"message": "RSVP updated"}
+    db.add(RSVP(user_id=user_id, event_id=data.event_id, status=data.status, **details))
+    db.commit()
+    return {"message": "RSVP saved"}
 
-# Cancel an RSVP
-@rsvp_bp.route("/api/rsvp/<event_id>", methods=["DELETE"])
-def cancel_rsvp(event_id):
-    user_id = request.args.get("userId")
-    if not user_id:
-        return jsonify({"error": "userId is required"}), 400
-    get_db().collection("rsvps").document(f"{user_id}_{event_id}").delete()
-    return jsonify({"message": "RSVP cancelled"})
 
-# Current status for one event (null if no RSVP yet)
-@rsvp_bp.route("/api/rsvp/<event_id>", methods=["GET"])
-def rsvp_status(event_id):
-    user_id = request.args.get("userId")
-    doc = get_db().collection("rsvps").document(f"{user_id}_{event_id}").get()
-    return jsonify({"status": doc.to_dict().get("status") if doc.exists else None})
+@router.delete("/rsvp/{event_id}")
+def cancel_rsvp(
+    event_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Cancel the current user's RSVP for an event."""
+    db.query(RSVP).filter_by(user_id=user_id, event_id=event_id).delete()
+    db.commit()
+    return {"message": "RSVP cancelled"}
 
-# All of this user's RSVPs, with status
-@rsvp_bp.route("/api/my-rsvps", methods=["GET"])
-def my_rsvps():
-    user_id = request.args.get("userId")
-    db = get_db()
-    events = []
-    for r in db.collection("rsvps").where("userId", "==", user_id).stream():
-        rsvp = r.to_dict()
-        event = db.collection("events").document(rsvp["eventId"]).get()
-        if event.exists:
-            events.append({"id": event.id, "status": rsvp["status"], **event.to_dict()})
-    return jsonify(events)
+
+@router.get("/rsvp/{event_id}", response_model=RSVPStatus)
+def rsvp_status(
+    event_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """The current user's status for one event (null if none)."""
+    rsvp = db.query(RSVP).filter_by(user_id=user_id, event_id=event_id).first()
+    return {"status": rsvp.status if rsvp else None}
+
+
+@router.get("/my-rsvps", response_model=List[RSVPOut])
+def my_rsvps(
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """All RSVPs of the current user, soonest event first."""
+    return db.query(RSVP).filter_by(user_id=user_id).order_by(RSVP.event_date).all()
+
+
+@router.get("/my-rsvps/summary", response_model=SummaryOut)
+def my_rsvps_summary(
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Counts and next event for the My RSVPs page."""
+    now = _now()
+    rsvps = db.query(RSVP).filter_by(user_id=user_id).all()
+    going = [r for r in rsvps if r.status == "Going" and r.event_date]
+    upcoming = [r for r in going if r.event_date >= now]
+    attended = [r for r in going if r.event_date < now]
+    interested = [r for r in rsvps if r.status == "Interested"]
+    next_event = min(upcoming, key=lambda r: r.event_date, default=None)
+    return {
+        "upcoming": len(upcoming),
+        "attended": len(attended),
+        "interested": len(interested),
+        "next_event": next_event,
+    }
+
+
+@router.get("/events/{event_id}/counts", response_model=EventCounts)
+def event_counts(
+    event_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Attending and interested counts for one event (Organizer page)."""
+    query = db.query(RSVP).filter_by(event_id=event_id)
+    return {
+        "event_id": event_id,
+        "attending": query.filter_by(status="Going").count(),
+        "interested": query.filter_by(status="Interested").count(),
+    }
+
+
+@router.get("/events/{event_id}/rsvps", response_model=List[AttendeeOut])
+def event_attendees(
+    event_id: str,
+    user_id: str = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+):
+    """Everyone who RSVPed to an event (AttendeeList).
+    TODO: restrict to organizers once Member 1's roles are ready."""
+    return db.query(RSVP).filter_by(event_id=event_id).all()
