@@ -2,7 +2,9 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.core.auth import get_current_user
-from app.schemas.event import EventUpdate
+from app.schemas.event import EventUpdatefrom app.core.auth import get_current_user
+from app.core.firebase import db
+from fastapi import HTTPException, Depends
 from app.services import event_service
 
 router = APIRouter(prefix="/events", tags=["Events"])
