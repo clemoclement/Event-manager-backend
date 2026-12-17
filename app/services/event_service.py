@@ -1,70 +1,29 @@
-
-from datetime import date, datetime, time, timezone
-
 from app.core.firebase import db
 
+COL = "events"
 
-def prepare_event_data(event_data: dict):
-    """Convert Python date and time values into Firestore-compatible strings."""
-    prepared_data = {}
-
-    for key, value in event_data.items():
-        if isinstance(value, (date, time)):
-            prepared_data[key] = value.isoformat()
-        else:
-            prepared_data[key] = value
-
-    return prepared_data
-
-
-def create_event(event_data: dict, organizer_id: str):
-    event_data = prepare_event_data(event_data)
-    event_data["organizer_id"] = organizer_id
-    event_data["created_at"] = datetime.now(timezone.utc)
-
-    doc_ref = db.collection("events").document()
-    doc_ref.set(event_data)
-
-    return doc_ref.id
-
+def list_events():
+    docs = db.collection(COL).stream()
+    return [{"id": d.id, **d.to_dict()} for d in docs]
 
 def get_event(event_id: str):
-    doc = db.collection("events").document(event_id).get()
+    doc = db.collection(COL).document(event_id).get()
+    return {"id": doc.id, **doc.to_dict()} if doc.exists else None
 
-    if not doc.exists:
-        return None
+def create_event(data: dict, organizer_id: str):
+    data["organizer_id"] = organizer_id
+    _, ref = db.collection(COL).add(data)
+    return {"id": ref.id, **data}
 
-    event = doc.to_dict()
-    event["id"] = doc.id
+def update_event(event_id: str, data: dict):
+    # Prevent updates to protected fields
+    data.pop("organizer_id", None)
+    data.pop("created_at", None)
+    # Drop None / blank values
+    data = {k: v for k, v in data.items() if v is not None}
+    db.collection(COL).document(event_id).update(data)
+    return get_event(event_id)
 
-    return event
-
-
-def update_event(event_id: str, event_data: dict, organizer_id: str):
-    event_data = prepare_event_data(event_data)
-
-    doc_ref = db.collection("events").document(event_id)
-    doc = doc_ref.get()
-
-    if not doc.exists:
-        return False
-
-    if doc.to_dict().get("organizer_id") != organizer_id:
-        return False
-
-    doc_ref.update(event_data)
-    return True
-
-
-def delete_event(event_id: str, organizer_id: str):
-    doc_ref = db.collection("events").document(event_id)
-    doc = doc_ref.get()
-
-    if not doc.exists:
-        return False
-
-    if doc.to_dict().get("organizer_id") != organizer_id:
-        return False
-
-    doc_ref.delete()
+def delete_event(event_id: str):
+    db.collection(COL).document(event_id).delete()
     return True
