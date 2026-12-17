@@ -397,3 +397,241 @@ def rsvp_summary(
         "interested": interested,
         "total": going + interested
     }
+
+
+# Dashboard-compatible RSVP endpoints using the existing nested Firestore data.
+
+
+class DashboardRSVPCreate(BaseModel):
+    event_id: str
+    status: RSVPStatus
+
+
+def parse_event_datetime(value):
+    """Convert an event date into a timezone-aware datetime."""
+    if not value:
+        return None
+
+    try:
+        if isinstance(value, datetime):
+            parsed = value
+        else:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+
+        return parsed.astimezone(timezone.utc)
+
+    except (ValueError, TypeError):
+        return None
+
+
+def format_dashboard_rsvp(event_id, event, rsvp):
+    """Combine RSVP information with its event details."""
+    return {
+        "event_id": event_id,
+        "status": rsvp.get("status"),
+        "user_id": rsvp.get("user_id"),
+        "event_title": event.get("title"),
+        "event_date": event.get("date"),
+        "event_venue": event.get("venue"),
+        "created_at": rsvp.get("created_at"),
+    }
+
+
+@router.post("/api/rsvp", status_code=status.HTTP_201_CREATED)
+def save_dashboard_rsvp(
+    body: DashboardRSVPCreate,
+    uid: str = Depends(get_current_user)
+):
+    event_ref = get_event_reference(body.event_id)
+    rsvp_ref = get_my_rsvp(body.event_id, uid)
+
+    existing_rsvp = rsvp_ref.get()
+
+    if existing_rsvp.exists:
+        if existing_rsvp.to_dict().get("status") == body.status.value:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="You already RSVPed with this status"
+            )
+
+        update_rsvp_transaction(
+            db.transaction(),
+            event_ref,
+            rsvp_ref,
+            body.status.value,
+            datetime.now(timezone.utc).isoformat()
+        )
+
+        return {"message": "RSVP updated successfully"}
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    rsvp_data = {
+        "user_id": uid,
+        "status": body.status.value,
+        "created_at": now,
+        "updated_at": now,
+    }
+
+    create_rsvp_transaction(
+        db.transaction(),
+        event_ref,
+        rsvp_ref,
+        rsvp_data,
+        body.status.value
+    )
+
+    return {"message": "RSVP saved successfully"}
+
+
+@router.delete("/api/rsvp/{event_id}")
+def cancel_dashboard_rsvp(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    delete_rsvp_transaction(
+        db.transaction(),
+        get_event_reference(event_id),
+        get_my_rsvp(event_id, uid)
+    )
+
+    return {"message": "RSVP cancelled successfully"}
+
+
+@router.get("/api/rsvp/{event_id}")
+def get_dashboard_rsvp_status(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    get_existing_event(event_id)
+
+    rsvp = get_my_rsvp(event_id, uid).get()
+
+    if not rsvp.exists:
+        return {"status": None}
+
+    return {"status": rsvp.to_dict().get("status")}
+
+
+@router.get("/api/my-rsvps")
+def get_dashboard_my_rsvps(
+    uid: str = Depends(get_current_user)
+):
+    results = []
+
+    for event_doc in db.collection("events").stream():
+        event = event_doc.to_dict()
+
+        if event.get("deleting") is True:
+            continue
+
+        rsvp = get_my_rsvp(event_doc.id, uid).get()
+
+        if rsvp.exists:
+            results.append(
+                format_dashboard_rsvp(
+                    event_doc.id,
+                    event,
+                    rsvp.to_dict()
+                )
+            )
+
+    results.sort(
+        key=lambda item: parse_event_datetime(item.get("event_date"))
+        or datetime.max.replace(tzinfo=timezone.utc)
+    )
+
+    return results
+
+
+@router.get("/api/my-rsvps/summary")
+def get_dashboard_rsvp_summary(
+    uid: str = Depends(get_current_user)
+):
+    rsvps = get_dashboard_my_rsvps(uid)
+
+    now = datetime.now(timezone.utc)
+
+    going = [
+        item for item in rsvps
+        if item.get("status") == RSVPStatus.GOING.value
+        and parse_event_datetime(item.get("event_date")) is not None
+    ]
+
+    upcoming = [
+        item for item in going
+        if parse_event_datetime(item["event_date"]) >= now
+    ]
+
+    attended = [
+        item for item in going
+        if parse_event_datetime(item["event_date"]) < now
+    ]
+
+    interested = [
+        item for item in rsvps
+        if item.get("status") == RSVPStatus.INTERESTED.value
+    ]
+
+    next_event = min(
+        upcoming,
+        key=lambda item: parse_event_datetime(item["event_date"]),
+        default=None
+    )
+
+    return {
+        "upcoming": len(upcoming),
+        "attended": len(attended),
+        "interested": len(interested),
+        "next_event": next_event,
+    }
+
+
+@router.get("/api/events/{event_id}/counts")
+def get_dashboard_event_counts(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    get_existing_event(event_id)
+
+    docs = get_rsvp_collection(event_id).stream()
+
+    attending = 0
+    interested = 0
+
+    for doc in docs:
+        rsvp_status = doc.to_dict().get("status")
+
+        if rsvp_status == RSVPStatus.GOING.value:
+            attending += 1
+        elif rsvp_status == RSVPStatus.INTERESTED.value:
+            interested += 1
+
+    return {
+        "event_id": event_id,
+        "attending": attending,
+        "interested": interested,
+    }
+
+
+@router.get("/api/events/{event_id}/rsvps")
+def get_dashboard_event_attendees(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    event = get_existing_event(event_id)
+    check_event_access(event, uid)
+
+    docs = get_rsvp_collection(event_id).stream()
+
+    return [
+        {
+            "user_id": doc.to_dict().get("user_id"),
+            "status": doc.to_dict().get("status"),
+            "event_id": event_id,
+        }
+        for doc in docs
+    ]
