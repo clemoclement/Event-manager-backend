@@ -1,68 +1,399 @@
-from flask import Blueprint, request, jsonify
-from firebase_admin import firestore
 
-rsvp_bp = Blueprint("rsvp", __name__)
+from datetime import datetime, timezone
+from enum import Enum
 
-VALID_STATUSES = ["Going", "Interested"]
+from fastapi import APIRouter, Depends, HTTPException, status
+from google.cloud import firestore
+from pydantic import BaseModel
 
-def get_db():
-    return firestore.client()
+from app.core.auth import get_current_user
+from app.core.firebase import db
 
-# Save an RSVP, or change its status (only ONE RSVP per user per event)
-@rsvp_bp.route("/api/rsvp", methods=["POST"])
-def save_rsvp():
-    data = request.get_json() or {}
-    user_id = data.get("userId")
-    event_id = data.get("eventId")
-    status = data.get("status")
 
-    if not user_id or not event_id:
-        return jsonify({"error": "userId and eventId are required"}), 400
-    if status not in VALID_STATUSES:
-        return jsonify({"error": "Status must be Going or Interested"}), 400
+router = APIRouter(tags=["RSVPs"])
 
-    ref = get_db().collection("rsvps").document(f"{user_id}_{event_id}")
-    doc = ref.get()
 
-    if doc.exists:
-        if doc.to_dict().get("status") == status:
-            return jsonify({"error": f"You already RSVPed as {status}"}), 409
-        ref.update({"status": status})
-        return jsonify({"message": "RSVP updated"})
+class RSVPStatus(str, Enum):
+    GOING = "Going"
+    INTERESTED = "Interested"
 
-    ref.set({
-        "userId": user_id,
-        "eventId": event_id,
-        "status": status,
-        "createdAt": firestore.SERVER_TIMESTAMP,
-    })
-    return jsonify({"message": "RSVP saved"}), 201
 
-# Cancel an RSVP
-@rsvp_bp.route("/api/rsvp/<event_id>", methods=["DELETE"])
-def cancel_rsvp(event_id):
-    user_id = request.args.get("userId")
-    if not user_id:
-        return jsonify({"error": "userId is required"}), 400
-    get_db().collection("rsvps").document(f"{user_id}_{event_id}").delete()
-    return jsonify({"message": "RSVP cancelled"})
+class RSVPCreate(BaseModel):
+    status: RSVPStatus
 
-# Current status for one event (null if no RSVP yet)
-@rsvp_bp.route("/api/rsvp/<event_id>", methods=["GET"])
-def rsvp_status(event_id):
-    user_id = request.args.get("userId")
-    doc = get_db().collection("rsvps").document(f"{user_id}_{event_id}").get()
-    return jsonify({"status": doc.to_dict().get("status") if doc.exists else None})
 
-# All of this user's RSVPs, with status
-@rsvp_bp.route("/api/my-rsvps", methods=["GET"])
-def my_rsvps():
-    user_id = request.args.get("userId")
-    db = get_db()
-    events = []
-    for r in db.collection("rsvps").where("userId", "==", user_id).stream():
-        rsvp = r.to_dict()
-        event = db.collection("events").document(rsvp["eventId"]).get()
-        if event.exists:
-            events.append({"id": event.id, "status": rsvp["status"], **event.to_dict()})
-    return jsonify(events)
+def get_event_reference(event_id: str):
+    return db.collection("events").document(event_id)
+
+
+def get_rsvp_collection(event_id: str):
+    return get_event_reference(event_id).collection("rsvps")
+
+
+def get_my_rsvp(event_id: str, uid: str):
+    return get_rsvp_collection(event_id).document(uid)
+
+
+def get_existing_event(event_id: str):
+    """Retrieve an event and reject missing or deleting events."""
+
+    event_doc = get_event_reference(event_id).get()
+
+    if not event_doc.exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found"
+        )
+
+    event = event_doc.to_dict()
+
+    if event.get("deleting") is True:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This event is being deleted"
+        )
+
+    event["id"] = event_doc.id
+
+    return event
+
+
+def get_going_count(transaction, rsvp_collection):
+    """Count current Going RSVPs within a transaction."""
+
+    going_query = rsvp_collection.where(
+        "status",
+        "==",
+        RSVPStatus.GOING.value
+    )
+
+    return len(list(transaction.get(going_query)))
+
+
+def check_event_exists(event_snapshot):
+    """Validate an event read inside a Firestore transaction."""
+
+    if not event_snapshot.exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Event not found"
+        )
+
+    event_data = event_snapshot.to_dict()
+
+    if event_data.get("deleting") is True:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This event is being deleted and cannot accept RSVP changes"
+        )
+
+    return event_data
+
+
+def check_event_access(event, uid):
+    """Allow only organizers or the event owner to view attendee data."""
+
+    user_doc = db.collection("users").document(uid).get()
+
+    is_global_organizer = (
+        user_doc.exists
+        and user_doc.to_dict().get("role") == "organizer"
+    )
+
+    is_event_owner = event.get("organizer_id") == uid
+
+    if not is_global_organizer and not is_event_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not allowed to view this event's attendee data"
+        )
+
+
+@firestore.transactional
+def create_rsvp_transaction(
+    transaction,
+    event_ref,
+    rsvp_ref,
+    rsvp_data,
+    requested_status
+):
+    """Create an RSVP while enforcing event capacity."""
+
+    event_snapshot = event_ref.get(transaction=transaction)
+    event_data = check_event_exists(event_snapshot)
+
+    existing_rsvp = rsvp_ref.get(transaction=transaction)
+
+    if existing_rsvp.exists:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="You already have an RSVP for this event. Update it instead."
+        )
+
+    if requested_status == RSVPStatus.GOING.value:
+        going_count = get_going_count(
+            transaction,
+            rsvp_ref.parent
+        )
+
+        capacity = event_data.get("capacity")
+
+        if capacity is not None and going_count >= capacity:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This event has reached its attendance capacity"
+            )
+
+        transaction.set(
+            event_ref,
+            {"going_count": going_count + 1},
+            merge=True
+        )
+
+    rsvp_data["event_date"] = str(event_data.get("date", ""))
+
+    transaction.set(rsvp_ref, rsvp_data)
+
+
+@firestore.transactional
+def update_rsvp_transaction(
+    transaction,
+    event_ref,
+    rsvp_ref,
+    requested_status,
+    updated_at
+):
+    """Update an RSVP and maintain the Going attendance count."""
+
+    event_snapshot = event_ref.get(transaction=transaction)
+    event_data = check_event_exists(event_snapshot)
+
+    existing_rsvp = rsvp_ref.get(transaction=transaction)
+
+    if not existing_rsvp.exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="You have not RSVPed to this event yet"
+        )
+
+    rsvp_data = existing_rsvp.to_dict()
+    old_status = rsvp_data.get("status")
+
+    if old_status != requested_status and (
+        old_status == RSVPStatus.GOING.value
+        or requested_status == RSVPStatus.GOING.value
+    ):
+        going_count = get_going_count(
+            transaction,
+            rsvp_ref.parent
+        )
+
+        new_count = going_count
+
+        if old_status == RSVPStatus.GOING.value:
+            new_count -= 1
+
+        if requested_status == RSVPStatus.GOING.value:
+            new_count += 1
+
+        capacity = event_data.get("capacity")
+
+        if capacity is not None and new_count > capacity:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This event has reached its attendance capacity"
+            )
+
+        transaction.set(
+            event_ref,
+            {"going_count": new_count},
+            merge=True
+        )
+
+    transaction.update(
+        rsvp_ref,
+        {
+            "status": requested_status,
+            "event_date": str(event_data.get("date", "")),
+            "updated_at": updated_at
+        }
+    )
+
+
+@firestore.transactional
+def delete_rsvp_transaction(
+    transaction,
+    event_ref,
+    rsvp_ref
+):
+    """Cancel an RSVP and update attendance when necessary."""
+
+    event_snapshot = event_ref.get(transaction=transaction)
+    check_event_exists(event_snapshot)
+
+    existing_rsvp = rsvp_ref.get(transaction=transaction)
+
+    if not existing_rsvp.exists:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="You do not have an RSVP to cancel"
+        )
+
+    rsvp_data = existing_rsvp.to_dict()
+
+    if rsvp_data.get("status") == RSVPStatus.GOING.value:
+        going_count = get_going_count(
+            transaction,
+            rsvp_ref.parent
+        )
+
+        transaction.set(
+            event_ref,
+            {"going_count": max(going_count - 1, 0)},
+            merge=True
+        )
+
+    transaction.delete(rsvp_ref)
+
+
+@router.post(
+    "/events/{event_id}/rsvps",
+    status_code=status.HTTP_201_CREATED
+)
+def create_rsvp(
+    event_id: str,
+    body: RSVPCreate,
+    uid: str = Depends(get_current_user)
+):
+    event_ref = get_event_reference(event_id)
+    rsvp_ref = get_my_rsvp(event_id, uid)
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    rsvp_data = {
+        "user_id": uid,
+        "status": body.status.value,
+        "created_at": now,
+        "updated_at": now
+    }
+
+    transaction = db.transaction()
+
+    create_rsvp_transaction(
+        transaction,
+        event_ref,
+        rsvp_ref,
+        rsvp_data,
+        body.status.value
+    )
+
+    return {
+        "message": "RSVP saved successfully",
+        "status": body.status.value
+    }
+
+
+@router.put("/events/{event_id}/rsvps/me")
+def update_my_rsvp(
+    event_id: str,
+    body: RSVPCreate,
+    uid: str = Depends(get_current_user)
+):
+    event_ref = get_event_reference(event_id)
+    rsvp_ref = get_my_rsvp(event_id, uid)
+
+    transaction = db.transaction()
+
+    update_rsvp_transaction(
+        transaction,
+        event_ref,
+        rsvp_ref,
+        body.status.value,
+        datetime.now(timezone.utc).isoformat()
+    )
+
+    return {
+        "message": "RSVP updated successfully",
+        "status": body.status.value
+    }
+
+
+@router.delete("/events/{event_id}/rsvps/me")
+def delete_my_rsvp(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    event_ref = get_event_reference(event_id)
+    rsvp_ref = get_my_rsvp(event_id, uid)
+
+    transaction = db.transaction()
+
+    delete_rsvp_transaction(
+        transaction,
+        event_ref,
+        rsvp_ref
+    )
+
+    return {
+        "message": "RSVP cancelled successfully"
+    }
+
+
+@router.get("/events/{event_id}/rsvps/me")
+def get_my_event_rsvp(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    get_existing_event(event_id)
+
+    rsvp = get_my_rsvp(event_id, uid).get()
+
+    if not rsvp.exists:
+        return {"status": None}
+
+    return rsvp.to_dict()
+
+
+@router.get("/events/{event_id}/rsvps")
+def list_event_rsvps(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    event = get_existing_event(event_id)
+    check_event_access(event, uid)
+
+    docs = get_rsvp_collection(event_id).stream()
+
+    return [
+        {"id": doc.id, **doc.to_dict()}
+        for doc in docs
+    ]
+
+
+@router.get("/events/{event_id}/rsvps/summary")
+def rsvp_summary(
+    event_id: str,
+    uid: str = Depends(get_current_user)
+):
+    event = get_existing_event(event_id)
+    check_event_access(event, uid)
+
+    docs = get_rsvp_collection(event_id).stream()
+
+    going = 0
+    interested = 0
+
+    for doc in docs:
+        rsvp_status = doc.to_dict().get("status")
+
+        if rsvp_status == RSVPStatus.GOING.value:
+            going += 1
+        elif rsvp_status == RSVPStatus.INTERESTED.value:
+            interested += 1
+
+    return {
+        "event_id": event_id,
+        "going": going,
+        "interested": interested,
+        "total": going + interested
+    }
