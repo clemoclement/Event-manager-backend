@@ -7,10 +7,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.routes.auth import router as auth_router
 from app.routes.events import router as event_router
 from rsvp_api import router as rsvp_router
+from app.routes.payments import router as payments_router
 
 
 app = FastAPI(title="Event & Workshop RSVP Manager API")
 
+app.include_router(payments_router)
 
 allowed_origins = [
     "http://localhost:5173",

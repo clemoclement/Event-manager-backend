@@ -6,3 +6,10 @@ app.db
 *.py[cod]
 .env
 serviceAccountKey.json
+
+.env
+serviceAccountKey.json
+venv/
+__pycache__/
+
+Event-manager-backend/
