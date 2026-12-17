@@ -8,11 +8,10 @@ security = HTTPBearer()
 def get_current_user(creds: HTTPAuthorizationCredentials = Depends(security)):
     try:
         decoded = auth.verify_id_token(creds.credentials)
-        return decoded["uid"]  # <-- returns UID, as requested
+        return decoded["uid"]  
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token")
 
-# 5. Role verification
 def require_organizer(uid: str = Depends(get_current_user)):
     doc = db.collection("users").document(uid).get()
     if not doc.exists or doc.to_dict().get("role") != "organizer":
