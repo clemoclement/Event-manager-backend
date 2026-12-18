@@ -1,4 +1,3 @@
-cat > app/core/firebase.py <<'EOF'
 import os
 
 import firebase_admin
@@ -17,4 +16,3 @@ if not firebase_admin._apps:
 
 
 db = firestore.client()
-EOF

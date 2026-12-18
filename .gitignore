@@ -13,3 +13,4 @@ venv/
 __pycache__/
 
 Event-manager-backend/
+/Event-manager-backend/
